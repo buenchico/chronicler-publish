@@ -1,0 +1,17 @@
+{
+  "name": "chronicler-publish",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Publish a Chronicler vault to Netlify with one command",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "deploy": "node publish.mjs",
+    "draft": "node publish.mjs --draft",
+    "build": "node publish.mjs --build-only"
+  },
+  "dependencies": {
+    "js-yaml": "^4.1.0",
+    "marked": "^18.0.0"
+  }
+}

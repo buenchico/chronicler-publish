@@ -1,0 +1,8 @@
+{
+  "vault": "/home/buenchico/juegos de rol/Partidas/Dracula Dossier/",
+  "siteId": "8348b92e-3afb-4ac2-a2ab-c16719db95a0",
+  "title": "Dracula Dossier",
+  "exclude": ["Master","Videos"],
+  "spoilers": "strip",
+  "noindex": true
+}
