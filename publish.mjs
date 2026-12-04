@@ -14,6 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { marked } from 'marked';
 import yaml from 'js-yaml';
+import { writeProjectZip } from './project-zip.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WIN = process.platform === 'win32';
@@ -83,6 +84,7 @@ const cfg = {
   exclude: Array.isArray(fileCfg.exclude) ? fileCfg.exclude : [],
   spoilers: fileCfg.spoilers === 'click' ? 'click' : 'strip',
   noindex: fileCfg.noindex !== false,
+  downloadProject: fileCfg.downloadProject === true,
   draft: !!args.draft,
   buildOnly: !!args.buildOnly,
 };
@@ -95,9 +97,18 @@ if (!fs.existsSync(cfg.vault) || !fs.statSync(cfg.vault).isDirectory()) {
   die(`Vault folder not found: ${cfg.vault}`);
 }
 {
-  const r = path.relative(cfg.vault, cfg.out);
-  if (r === '' || (!r.startsWith('..') && !path.isAbsolute(r))) {
-    die('The output folder must be outside your vault.');
+  // Resolve existing ancestors too, so an output symlink cannot hide overlap.
+  function realLocation(p) {
+    if (fs.existsSync(p)) return fs.realpathSync(p);
+    return path.join(realLocation(path.dirname(p)), path.basename(p));
+  }
+  const vault = realLocation(cfg.vault), out = realLocation(cfg.out);
+  const contains = (a, b) => {
+    const r = path.relative(a, b);
+    return r === '' || (r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r));
+  };
+  if (contains(vault, out) || contains(out, vault)) {
+    die('The output folder and vault must not overlap.');
   }
 }
 
@@ -163,14 +174,31 @@ const assets = [];
 let skippedExcluded = 0;
 let skippedPrivate = 0;
 
-function splitFrontmatter(raw, rel) {
+// Redact the source before Markdown/HTML conversion, including frontmatter and
+// standalone or multiline spoilers. Ambiguous/unclosed delimiters fail closed.
+function stripProjectSpoilers(raw, rel) {
+  // In tables, use '| |' for an empty cell rather than the ambiguous '||'.
+  if (/^[ \t]*\|(?!\|)[^\r\n]*\|\|/m.test(raw)) {
+    die(`${rel}: ambiguous || in a table row. Use | | for empty cells or move spoilers outside the table.`);
+  }
+  if (/\|{3,}/.test(raw)) die(`${rel}: ambiguous run of pipe characters; refusing to export.`);
+  const safe = raw.replace(/\|\|[\s\S]*?\|\|/g, 'REDACTED');
+  if (safe.includes('||')) die(`${rel}: unclosed spoiler delimiter; refusing to publish a potentially private note.`);
+  return safe;
+}
+
+function splitFrontmatter(raw, rel, strict = false) {
   const m = raw.match(/^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/);
-  if (!m) return { fm: {}, body: raw };
+  if (!m) {
+    if (strict && /^---[ \t]*(?:\r?\n|$)/.test(raw)) die(`${rel}: unclosed frontmatter; refusing to export.`);
+    return { fm: {}, body: raw };
+  }
   let fm = {};
   try {
     const v = yaml.load(m[1] || '');
     if (v && typeof v === 'object' && !Array.isArray(v)) fm = v;
   } catch (e) {
+    if (strict) die(`${rel}: invalid frontmatter; refusing to export.`);
     warn(`${rel}: couldn't read the frontmatter (${e.reason || e.message})`);
   }
   return { fm, body: raw.slice(m[0].length) };
@@ -178,14 +206,19 @@ function splitFrontmatter(raw, rel) {
 
 function addPage(rel) {
   const raw = fs.readFileSync(path.join(cfg.vault, ...rel.split('/')), 'utf8').replace(/^\uFEFF/, '');
-  const { fm, body } = splitFrontmatter(raw, rel);
-  if (String(fm.publish).toLowerCase() === 'false') {
+  const strict = cfg.downloadProject || cfg.spoilers === 'strip';
+  const original = splitFrontmatter(raw, rel, strict);
+  if (Object.entries(original.fm).some(([k, v]) => k.toLowerCase() === 'publish' && String(v).trim().toLowerCase() === 'false')) {
     skippedPrivate++;
     return;
   }
+  const safeRaw = strict ? stripProjectSpoilers(raw, rel) : raw;
+  const { fm, body } = cfg.spoilers === 'strip' ? splitFrontmatter(safeRaw, rel, true) : original;
+  if (cfg.downloadProject) splitFrontmatter(safeRaw, rel, true);
   const stem = path.posix.basename(rel).replace(/\.(md|markdown)$/i, '');
   pages.push({
     rel,
+    safeRaw,
     stem,
     fm,
     body,
@@ -205,6 +238,7 @@ function walk(dir, rel) {
     let isDir = e.isDirectory();
     let isFile = e.isFile();
     if (e.isSymbolicLink()) {
+      if (cfg.downloadProject) die(`Cannot archive a symbolic link or junction: ${r}`);
       try {
         const s = fs.statSync(path.join(dir, e.name));
         isDir = s.isDirectory();
@@ -537,6 +571,9 @@ a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible,.
 .shell{display:grid;grid-template-columns:18rem minmax(0,1fr);min-height:100vh}
 .side{position:sticky;top:0;align-self:start;height:100vh;overflow:auto;padding:1rem;background:var(--surface);border-right:1px solid var(--rule);font:.9375rem/1.4 var(--sans)}
 .side .brand{display:block;margin:0 0 .75rem;font:600 1.1rem var(--serif);color:var(--ink);text-decoration:none}
+.project-download{display:block;padding:.55rem .7rem;margin:0 0 .75rem;border:1px solid var(--accent);border-radius:4px;background:var(--accent);color:var(--bg);font:600 .875rem/1.3 var(--sans);text-align:center;text-decoration:none}
+.project-download:hover{text-decoration:underline}
+.top .project-download{margin:0;margin-left:auto}
 .side input{width:100%;padding:.45rem .6rem;margin-bottom:.75rem;border:1px solid var(--rule);border-radius:4px;background:var(--bg);color:var(--ink);font:inherit}
 .side ul{list-style:none;margin:0;padding:0}
 .side li a{display:block;padding:.2rem .4rem;border-radius:3px;color:var(--ink);text-decoration:none}
@@ -596,11 +633,11 @@ pre code{background:none;padding:0}
 .fnref{font-size:.75em}
 .index-group{margin-top:1.5rem}
 @media (max-width:52rem){
- .top{display:flex}
+ .top{display:flex;flex-wrap:wrap;gap:.5rem}
  .shell{display:block}
  .side{display:none;position:static;height:auto;border-right:0;border-bottom:1px solid var(--rule)}
  body.nav-open .side{display:block}
- .side .brand{display:none}
+ .side .brand,.side .project-download{display:none}
  .infobox{float:none;width:auto;margin:0 0 1.25rem}
 }
 @media print{.side,.top{display:none}.shell{display:block}}
@@ -652,6 +689,13 @@ const SITE_JS = `
 
 const robots = cfg.noindex ? '<meta name="robots" content="noindex, nofollow">\n' : '';
 
+const projectZipPath = '_pub/chronicler-project.zip';
+function downloadLink(root) {
+  return cfg.downloadProject
+    ? `<a class="project-download" href="${root}${projectZipPath}" download="chronicler-project.zip">Download Chronicler Project</a>`
+    : '';
+}
+
 function shell(page, bodyHtml, infobox) {
   const depth = page.out.split('/').length - 1;
   const root = '../'.repeat(depth);
@@ -664,9 +708,9 @@ ${robots}<title>${esc(page.title)} - ${esc(cfg.title)}</title>
 <link rel="stylesheet" href="${root}_pub/site.css">
 </head>
 <body data-root="${root}" data-path="${esc(page.out)}">
-<header class="top"><button type="button" aria-label="Show or hide the page list">Pages</button><a class="site" href="${root}index.html">${esc(cfg.title)}</a></header>
+<header class="top"><button type="button" aria-label="Show or hide the page list">Pages</button><a class="site" href="${root}index.html">${esc(cfg.title)}</a>${downloadLink(root)}</header>
 <div class="shell">
-<nav class="side" aria-label="Pages"><a class="brand" href="${root}index.html">${esc(cfg.title)}</a><input id="q" type="search" placeholder="Filter pages" aria-label="Filter pages"><div id="tree"></div><noscript><a href="${root}index.html">All pages</a></noscript></nav>
+<nav class="side" aria-label="Pages"><a class="brand" href="${root}index.html">${esc(cfg.title)}</a>${downloadLink(root)}<input id="q" type="search" placeholder="Filter pages" aria-label="Filter pages"><div id="tree"></div><noscript><a href="${root}index.html">All pages</a></noscript></nav>
 <main><article>
 <h1>${esc(page.title)}</h1>
 ${infobox}${bodyHtml}
@@ -754,6 +798,32 @@ for (const a of assets) {
   assetBytes += fs.statSync(dest).size;
 }
 
+// Build the download exclusively from the approved pages and published media.
+// Never copy the vault wholesale (hidden metadata may contain private material).
+if (cfg.downloadProject) {
+  const destination = path.join(cfg.out, ...projectZipPath.split('/'));
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chronicler-player-project-'));
+  try {
+    const root = path.join(temp, path.basename(cfg.vault) || 'Chronicler Project');
+    fs.mkdirSync(root);
+    function stagedPath(rel) {
+      const dest = path.join(root, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      return dest;
+    }
+    for (const p of pages) fs.writeFileSync(stagedPath(p.rel), p.safeRaw, 'utf8');
+    for (const a of assets) fs.copyFileSync(path.join(cfg.out, ...a.rel.split('/')), stagedPath(a.rel));
+    const result = writeProjectZip(root, destination);
+    console.log(`Player project download: ${result.entries} entries, ${(result.bytes / 1048576).toFixed(1)} MB`);
+  } catch (e) {
+    fs.rmSync(temp, { recursive: true, force: true });
+    die(`Could not create project ZIP: ${e.message}`);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 console.log(
   `\nBuilt ${pages.length} pages and ${assets.length} files (${(assetBytes / 1048576).toFixed(1)} MB)` +
     (skippedExcluded || skippedPrivate
@@ -761,7 +831,8 @@ console.log(
       : '') +
     '.'
 );
-if (cfg.spoilers === 'strip') console.log('Spoilers (||text||) are removed from the published site.');
+if (cfg.spoilers === 'strip') console.log('Spoilers (||text||) are removed from the published HTML pages.');
+if (cfg.downloadProject) console.log('Project ZIP contains only published Markdown and media, with spoilers removed regardless of website spoiler mode.');
 if (warnings.length) {
   const shown = [...new Set(warnings)];
   console.log(`\n${shown.length} thing(s) to check:`);
